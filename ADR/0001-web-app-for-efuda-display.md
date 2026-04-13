@@ -2,7 +2,7 @@ ADR-0001 絵札表示をOBSスクリプトではなくWebアプリで実装す�
 
 # ステータス
 
-proposed
+accepted
 
 # コンテキスト
 
