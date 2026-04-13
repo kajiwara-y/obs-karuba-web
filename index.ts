@@ -5,9 +5,13 @@ import type { WSContext } from "hono/ws";
 import {
   getAllCards,
   setCardTaken,
+  setCardFeaturing,
+  clearFeaturing,
   resetAllCards,
   getLayout,
   setLayout,
+  getFeatureEnabled,
+  setFeatureEnabled,
 } from "./src/db";
 import { addClient, removeClient, broadcast } from "./src/ws";
 
@@ -31,6 +35,7 @@ app.get(
           type: "state",
           cards: getAllCards(),
           layout: getLayout(),
+          feature_enabled: getFeatureEnabled(),
         })
       );
     },
@@ -50,44 +55,102 @@ app.get(
 // 全カード取得
 app.get("/api/cards", (c) => c.json(getAllCards()));
 
-// 1枚の取得状態を変更: POST /api/cards/:id/taken  body: { taken: bool }
-app.post("/api/cards/:id/taken", async (c) => {
+// 1枚を除外: POST /api/cards/:id/exclude
+// フィーチャーON時: featuring状態に移行してシャッフル待機
+// フィーチャーOFF時: 即座に除外してシャッフル
+app.post("/api/cards/:id/exclude", async (c) => {
   const id = Number(c.req.param("id"));
-  const { taken } = await c.req.json<{ taken: boolean }>();
-  setCardTaken(id, taken);
-  const cards = getAllCards();
-  // 残り札をシャッフルしてブロードキャスト（OBS表示用画面の順序をランダムにする）
-  const remaining = cards.filter((card) => !card.taken);
-  for (let i = remaining.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [remaining[i], remaining[j]] = [remaining[j], remaining[i]];
+  const featureEnabled = getFeatureEnabled();
+
+  if (featureEnabled) {
+    // 他の featuring 中の札があれば操作を拒否
+    const cards = getAllCards();
+    const hasFeaturing = cards.some((card) => card.featuring);
+    if (hasFeaturing) {
+      return c.json({ ok: false, reason: "featuring_in_progress" }, 409);
+    }
+    // featuring 状態に移行
+    setCardFeaturing(id);
+    const updatedCards = getAllCards();
+    broadcast({ type: "state", cards: updatedCards, layout: getLayout(), feature_enabled: featureEnabled });
+    return c.json({ ok: true, cards: updatedCards });
+  } else {
+    // フィーチャーOFF: 即座に除外してシャッフル
+    setCardTaken(id, true);
+    const cards = getAllCards();
+    const remaining = shuffled(cards.filter((card) => !card.taken));
+    const takenCards = cards.filter((card) => card.taken);
+    broadcast({ type: "state", cards: [...remaining, ...takenCards], layout: getLayout(), feature_enabled: featureEnabled });
+    return c.json({ ok: true, cards });
   }
-  const takenCards = cards.filter((card) => card.taken);
-  broadcast({ type: "state", cards: [...remaining, ...takenCards], layout: getLayout() });
-  return c.json({ ok: true, cards });
+});
+
+// featuring 中の札を除外してシャッフル: POST /api/cards/complete-featuring
+app.post("/api/cards/complete-featuring", (c) => {
+  const cards = getAllCards();
+  const featuringCard = cards.find((card) => card.featuring);
+  if (!featuringCard) {
+    return c.json({ ok: false, reason: "no_featuring_card" }, 400);
+  }
+  setCardTaken(featuringCard.id, true); // featuring=0 もクリアされる
+  const updatedCards = getAllCards();
+  const remaining = shuffled(updatedCards.filter((card) => !card.taken));
+  const takenCards = updatedCards.filter((card) => card.taken);
+  const featureEnabled = getFeatureEnabled();
+  broadcast({ type: "state", cards: [...remaining, ...takenCards], layout: getLayout(), feature_enabled: featureEnabled });
+  return c.json({ ok: true, cards: updatedCards });
 });
 
 // 全カードをリセット
 app.post("/api/cards/reset", (c) => {
   resetAllCards();
   const cards = getAllCards();
-  broadcast({ type: "state", cards, layout: getLayout() });
+  const featureEnabled = getFeatureEnabled();
+  broadcast({ type: "state", cards, layout: getLayout(), feature_enabled: featureEnabled });
   return c.json({ ok: true, cards });
 });
 
 // シャッフル（ランダム順をDBに保存せず、ブロードキャストだけで済ます）
 app.post("/api/cards/shuffle", (c) => {
   const cards = getAllCards();
-  // 残り札をシャッフルしてブロードキャスト
-  const remaining = cards.filter((card) => !card.taken);
-  for (let i = remaining.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [remaining[i], remaining[j]] = [remaining[j], remaining[i]];
-  }
+  const remaining = shuffled(cards.filter((card) => !card.taken));
   const taken = cards.filter((card) => card.taken);
-  broadcast({ type: "state", cards: [...remaining, ...taken], layout: getLayout() });
+  const featureEnabled = getFeatureEnabled();
+  broadcast({ type: "state", cards: [...remaining, ...taken], layout: getLayout(), feature_enabled: featureEnabled });
   return c.json({ ok: true });
 });
+
+// フィーチャー設定取得
+app.get("/api/settings/feature", (c) => c.json({ feature_enabled: getFeatureEnabled() }));
+
+// フィーチャー設定更新: POST /api/settings/feature  body: { enabled: bool }
+app.post("/api/settings/feature", async (c) => {
+  const { enabled } = await c.req.json<{ enabled: boolean }>();
+  setFeatureEnabled(enabled);
+  const cards = getAllCards();
+  const featureEnabled = getFeatureEnabled();
+  broadcast({ type: "state", cards, layout: getLayout(), feature_enabled: featureEnabled });
+  return c.json({ ok: true, feature_enabled: featureEnabled });
+});
+
+// ============================================================
+// ユーティリティ
+// ============================================================
+
+function shuffled<T>(arr: T[]): T[] {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = a[i]!;
+    a[i] = a[j]!;
+    a[j] = tmp;
+  }
+  return a;
+}
+
+// ============================================================
+// レイアウト設定
+// ============================================================
 
 // レイアウト設定取得
 app.get("/api/layout", (c) => c.json(getLayout()));
@@ -96,7 +159,8 @@ app.get("/api/layout", (c) => c.json(getLayout()));
 app.post("/api/layout", async (c) => {
   const body = await c.req.json();
   const layout = setLayout(body);
-  broadcast({ type: "state", cards: getAllCards(), layout });
+  const featureEnabled = getFeatureEnabled();
+  broadcast({ type: "state", cards: getAllCards(), layout, feature_enabled: featureEnabled });
   return c.json({ ok: true, layout });
 });
 
@@ -126,18 +190,47 @@ function obsDisplayHtml(): string {
     #board { position: relative; }
     .card { position: absolute; overflow: hidden; }
     .card img { width: 100%; height: 100%; object-fit: contain; display: block; }
+
+    /* フィーチャー中: 1枚フルスクリーン */
+    #feature-overlay {
+      display: none;
+      position: fixed; inset: 0;
+      background: #000;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+    }
+    #feature-overlay.active { display: flex; }
+    #feature-overlay img {
+      max-width: 100%; max-height: 100%;
+      object-fit: contain;
+    }
   </style>
 </head>
 <body>
   <div id="board"></div>
+  <div id="feature-overlay"><img id="feature-img" src="" alt=""></div>
   <script>
     const board = document.getElementById('board');
+    const featureOverlay = document.getElementById('feature-overlay');
+    const featureImg = document.getElementById('feature-img');
     let currentCards = [];
     let currentLayout = {};
 
     function render(cards, layout) {
       currentCards = cards;
       currentLayout = layout;
+
+      const featuringCard = cards.find(c => c.featuring);
+
+      // フィーチャー中はオーバーレイを表示してグリッドを隠す
+      if (featuringCard) {
+        featureImg.src = '/cards/' + featuringCard.filename;
+        featureImg.alt = featuringCard.kana;
+        featureOverlay.classList.add('active');
+        return;
+      }
+      featureOverlay.classList.remove('active');
 
       const cols = layout.columns;
       const rows = layout.rows;
@@ -216,9 +309,47 @@ function operatorHtml(): string {
     #ws-status { font-size: 0.75rem; color: #888; }
 
     button { padding: 8px 16px; border: none; border-radius: 6px; cursor: pointer; font-size: 0.9rem; }
-    #btn-shuffle { background: #4a90e2; color: #fff; }
-    #btn-reset   { background: #e24a4a; color: #fff; }
-    #btn-save-layout { background: #5cb85c; color: #fff; }
+    #btn-shuffle         { background: #4a90e2; color: #fff; }
+    #btn-shuffle:disabled { background: #2a4a6e; color: #888; cursor: not-allowed; }
+    #btn-reset           { background: #e24a4a; color: #fff; }
+    #btn-save-layout     { background: #5cb85c; color: #fff; }
+
+    /* フィーチャー中バナー */
+    #featuring-banner {
+      display: none;
+      background: #7b3f00; border: 2px solid #ffb347; border-radius: 8px;
+      padding: 12px 16px; margin-bottom: 16px;
+      align-items: center; gap: 12px; flex-wrap: wrap;
+    }
+    #featuring-banner.active { display: flex; }
+    #featuring-banner .banner-text { font-size: 0.95rem; flex: 1; }
+    #featuring-banner .featuring-kana { font-size: 1.4rem; font-weight: bold; color: #ffb347; }
+    #btn-complete-featuring {
+      background: #ffb347; color: #1a1a1a; font-weight: bold;
+      padding: 10px 20px;
+    }
+
+    /* フィーチャー設定トグル */
+    #feature-toggle-row {
+      display: flex; align-items: center; gap: 10px; margin-bottom: 16px;
+    }
+    .toggle-label { font-size: 0.9rem; color: #ccc; }
+    .toggle-switch {
+      position: relative; display: inline-block; width: 44px; height: 24px;
+    }
+    .toggle-switch input { opacity: 0; width: 0; height: 0; }
+    .toggle-slider {
+      position: absolute; cursor: pointer; inset: 0;
+      background: #444; border-radius: 24px; transition: background 0.2s;
+    }
+    .toggle-slider:before {
+      content: ''; position: absolute;
+      width: 18px; height: 18px; left: 3px; bottom: 3px;
+      background: #fff; border-radius: 50%; transition: transform 0.2s;
+    }
+    .toggle-switch input:checked + .toggle-slider { background: #4a90e2; }
+    .toggle-switch input:checked + .toggle-slider:before { transform: translateX(20px); }
+    #feature-status-text { font-size: 0.8rem; color: #888; }
 
     #card-grid {
       display: grid;
@@ -236,12 +367,23 @@ function operatorHtml(): string {
     .card-cell .kana { font-size: 0.75rem; color: #ccc; }
     .card-cell.taken img   { opacity: 0.2; filter: grayscale(1); }
     .card-cell.taken .kana { text-decoration: line-through; color: #666; }
-    .card-cell.taken { border-color: #555; }
+    .card-cell.taken { border-color: #555; cursor: default; }
+    .card-cell.featuring { border-color: #ffb347; background: rgba(255,179,71,0.1); cursor: default; }
+    .card-cell.featuring .kana { color: #ffb347; }
     .card-cell.on-obs { border-color: #4a90e2; }
     .card-cell.on-obs .kana { color: #4a90e2; }
     .obs-badge {
       font-size: 0.6rem; background: #4a90e2; color: #fff;
       border-radius: 3px; padding: 1px 4px; margin-top: 2px;
+    }
+    .featuring-badge {
+      font-size: 0.6rem; background: #ffb347; color: #1a1a1a;
+      border-radius: 3px; padding: 1px 4px; margin-top: 2px; font-weight: bold;
+    }
+
+    /* フィーチャー中は未取得札のクリックを無効化 */
+    body.featuring-lock .card-cell:not(.taken):not(.featuring) {
+      opacity: 0.5; cursor: not-allowed; pointer-events: none;
     }
 
     #layout-form {
@@ -261,6 +403,15 @@ function operatorHtml(): string {
 <body>
   <h1>かるた 配信者操作画面</h1>
 
+  <!-- フィーチャー中バナー -->
+  <div id="featuring-banner">
+    <div class="banner-text">
+      フィーチャー中: <span class="featuring-kana" id="featuring-kana-text">--</span>
+      &nbsp; OBSにフルスクリーン表示中。シャッフルしてグリッドに戻します。
+    </div>
+    <button id="btn-complete-featuring">シャッフルしてグリッドに戻す</button>
+  </div>
+
   <div id="status-bar">
     <div>残り: <span id="remaining-count">--</span> 枚</div>
     <button id="btn-shuffle">シャッフル</button>
@@ -268,7 +419,17 @@ function operatorHtml(): string {
     <span id="ws-status">接続中...</span>
   </div>
 
-  <h2>札一覧（クリックで取得 / 戻す）</h2>
+  <!-- フィーチャー設定トグル -->
+  <div id="feature-toggle-row">
+    <span class="toggle-label">フィーチャー演出</span>
+    <label class="toggle-switch">
+      <input type="checkbox" id="feature-toggle">
+      <span class="toggle-slider"></span>
+    </label>
+    <span id="feature-status-text">OFF</span>
+  </div>
+
+  <h2>札一覧（クリックで除外）</h2>
   <div id="card-grid"></div>
 
   <h2>レイアウト設定</h2>
@@ -286,10 +447,13 @@ function operatorHtml(): string {
   <script>
     const LAYOUT_KEYS = ['columns','rows','padding','margin_x','margin_y','canvas_width','canvas_height'];
     let allCards = [];
+    let featureEnabled = false;
 
-    function renderGrid(cards, layout) {
+    function renderGrid(cards, layout, featEnabled) {
       allCards = cards;
-      const remaining = cards.filter(c => !c.taken).length;
+      featureEnabled = featEnabled;
+
+      const remaining = cards.filter(c => !c.taken && !c.featuring).length;
       document.getElementById('remaining-count').textContent = remaining;
 
       // レイアウトフォーム（手動編集中でなければ反映）
@@ -298,10 +462,32 @@ function operatorHtml(): string {
         if (el && !el.dataset.dirty) el.value = layout[k];
       });
 
+      // フィーチャー設定トグル更新
+      const toggle = document.getElementById('feature-toggle');
+      if (!toggle._userEditing) {
+        toggle.checked = featEnabled;
+        document.getElementById('feature-status-text').textContent = featEnabled ? 'ON' : 'OFF';
+      }
+
+      // フィーチャー中バナー
+      const featuringCard = cards.find(c => c.featuring);
+      const banner = document.getElementById('featuring-banner');
+      const btnShuffle = document.getElementById('btn-shuffle');
+      if (featuringCard) {
+        document.getElementById('featuring-kana-text').textContent = featuringCard.kana;
+        banner.classList.add('active');
+        document.body.classList.add('featuring-lock');
+        btnShuffle.disabled = true;
+      } else {
+        banner.classList.remove('active');
+        document.body.classList.remove('featuring-lock');
+        btnShuffle.disabled = false;
+      }
+
       // OBSに表示されている札のIDセット（未取得の先頭 columns×rows 枚）
       const slots = layout.columns * layout.rows;
       const obsIds = new Set(
-        cards.filter(c => !c.taken).slice(0, slots).map(c => c.id)
+        cards.filter(c => !c.taken && !c.featuring).slice(0, slots).map(c => c.id)
       );
 
       const grid = document.getElementById('card-grid');
@@ -309,7 +495,11 @@ function operatorHtml(): string {
       cards.forEach(card => {
         const isOnObs = obsIds.has(card.id);
         const cell = document.createElement('div');
-        cell.className = 'card-cell' + (card.taken ? ' taken' : '') + (isOnObs ? ' on-obs' : '');
+        let cls = 'card-cell';
+        if (card.taken)     cls += ' taken';
+        if (card.featuring) cls += ' featuring';
+        if (isOnObs)        cls += ' on-obs';
+        cell.className = cls;
 
         const img = document.createElement('img');
         img.src = '/cards/' + card.filename;
@@ -322,25 +512,38 @@ function operatorHtml(): string {
         cell.appendChild(img);
         cell.appendChild(kana);
 
-        if (isOnObs) {
+        if (card.featuring) {
+          const badge = document.createElement('div');
+          badge.className = 'featuring-badge';
+          badge.textContent = 'フィーチャー中';
+          cell.appendChild(badge);
+        } else if (isOnObs) {
           const badge = document.createElement('div');
           badge.className = 'obs-badge';
           badge.textContent = 'OBS表示中';
           cell.appendChild(badge);
         }
 
-        cell.addEventListener('click', () => toggleCard(card.id, card.taken));
+        if (!card.taken && !card.featuring) {
+          cell.addEventListener('click', () => excludeCard(card.id));
+        }
         grid.appendChild(cell);
       });
     }
 
-    async function toggleCard(id, currentTaken) {
-      await fetch('/api/cards/' + id + '/taken', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ taken: !currentTaken }),
-      });
+    async function excludeCard(id) {
+      const res = await fetch('/api/cards/' + id + '/exclude', { method: 'POST' });
+      if (!res.ok) {
+        const body = await res.json();
+        if (body.reason === 'featuring_in_progress') {
+          alert('フィーチャー中です。先にシャッフルしてグリッドに戻してください。');
+        }
+      }
     }
+
+    document.getElementById('btn-complete-featuring').addEventListener('click', () =>
+      fetch('/api/cards/complete-featuring', { method: 'POST' })
+    );
 
     document.getElementById('btn-shuffle').addEventListener('click', () =>
       fetch('/api/cards/shuffle', { method: 'POST' })
@@ -366,6 +569,20 @@ function operatorHtml(): string {
       document.getElementById('lf-' + k).addEventListener('input', function() { this.dataset.dirty = '1'; });
     });
 
+    // フィーチャートグル
+    const featureToggle = document.getElementById('feature-toggle');
+    featureToggle.addEventListener('change', async function() {
+      this._userEditing = true;
+      const enabled = this.checked;
+      document.getElementById('feature-status-text').textContent = enabled ? 'ON' : 'OFF';
+      await fetch('/api/settings/feature', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      this._userEditing = false;
+    });
+
     const wsStatus = document.getElementById('ws-status');
     function connect() {
       const ws = new WebSocket('ws://' + location.host + '/ws');
@@ -377,7 +594,7 @@ function operatorHtml(): string {
       };
       ws.onmessage = (evt) => {
         const msg = JSON.parse(evt.data);
-        if (msg.type === 'state') renderGrid(msg.cards, msg.layout);
+        if (msg.type === 'state') renderGrid(msg.cards, msg.layout, msg.feature_enabled ?? false);
       };
     }
     connect();

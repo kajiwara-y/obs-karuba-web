@@ -19,6 +19,7 @@ export type Card = {
   filename: string;
   kana: string;
   taken: boolean;
+  featuring: boolean;
 };
 
 export type LayoutConfig = {
@@ -41,17 +42,30 @@ export function getDb(): Database {
 
   _db.exec(`
     CREATE TABLE IF NOT EXISTS cards (
-      id       INTEGER PRIMARY KEY,
-      filename TEXT NOT NULL,
-      kana     TEXT NOT NULL,
-      taken    INTEGER NOT NULL DEFAULT 0
+      id        INTEGER PRIMARY KEY,
+      filename  TEXT NOT NULL,
+      kana      TEXT NOT NULL,
+      taken     INTEGER NOT NULL DEFAULT 0,
+      featuring INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS layout (
       key   TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS game_settings (
+      key   TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
   `);
+
+  // 既存テーブルへの featuring カラム追加（マイグレーション）
+  try {
+    _db.exec("ALTER TABLE cards ADD COLUMN featuring INTEGER NOT NULL DEFAULT 0");
+  } catch {
+    // 既にカラムが存在する場合は無視
+  }
 
   // 初回のみ全カードをINSERT
   const count = (_db.query("SELECT COUNT(*) as c FROM cards").get() as { c: number }).c;
@@ -83,31 +97,61 @@ export function getDb(): Database {
     upsertLayout.run(k, String(v));
   }
 
+  // game_settings デフォルト値
+  _db.prepare("INSERT OR IGNORE INTO game_settings (key, value) VALUES (?, ?)").run(
+    "feature_enabled", "0"
+  );
+
   return _db;
 }
 
 export function getAllCards(): Card[] {
   const db = getDb();
-  return (db.query("SELECT id, filename, kana, taken FROM cards ORDER BY id").all() as any[]).map(
-    (row) => ({ ...row, taken: row.taken === 1 })
+  return (db.query("SELECT id, filename, kana, taken, featuring FROM cards ORDER BY id").all() as any[]).map(
+    (row) => ({ ...row, taken: row.taken === 1, featuring: row.featuring === 1 })
   );
 }
 
 export function getRemainingCards(): Card[] {
   const db = getDb();
-  return (db.query("SELECT id, filename, kana, taken FROM cards WHERE taken = 0 ORDER BY id").all() as any[]).map(
-    (row) => ({ ...row, taken: false })
+  return (db.query("SELECT id, filename, kana, taken, featuring FROM cards WHERE taken = 0 ORDER BY id").all() as any[]).map(
+    (row) => ({ ...row, taken: false, featuring: row.featuring === 1 })
   );
 }
 
 export function setCardTaken(id: number, taken: boolean): void {
   const db = getDb();
-  db.prepare("UPDATE cards SET taken = ? WHERE id = ?").run(taken ? 1 : 0, id);
+  db.prepare("UPDATE cards SET taken = ?, featuring = 0 WHERE id = ?").run(taken ? 1 : 0, id);
+}
+
+export function setCardFeaturing(id: number): void {
+  const db = getDb();
+  // 他の featuring をクリアしてから対象をセット
+  db.exec("UPDATE cards SET featuring = 0");
+  db.prepare("UPDATE cards SET featuring = 1 WHERE id = ?").run(id);
+}
+
+export function clearFeaturing(): void {
+  const db = getDb();
+  db.exec("UPDATE cards SET featuring = 0");
 }
 
 export function resetAllCards(): void {
   const db = getDb();
-  db.exec("UPDATE cards SET taken = 0");
+  db.exec("UPDATE cards SET taken = 0, featuring = 0");
+}
+
+export function getFeatureEnabled(): boolean {
+  const db = getDb();
+  const row = db.query("SELECT value FROM game_settings WHERE key = 'feature_enabled'").get() as { value: string } | null;
+  return row?.value === "1";
+}
+
+export function setFeatureEnabled(enabled: boolean): void {
+  const db = getDb();
+  db.prepare("INSERT OR REPLACE INTO game_settings (key, value) VALUES ('feature_enabled', ?)").run(
+    enabled ? "1" : "0"
+  );
 }
 
 export function getLayout(): LayoutConfig {
