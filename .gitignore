@@ -38,5 +38,3 @@ karuta.db
 karuta.db-shm
 karuta.db-wal
 
-# 生成済み絵札画像（fuda/ で生成するもの）
-cards/
